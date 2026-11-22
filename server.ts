@@ -1676,11 +1676,16 @@ Sitemap: ${SITE_URL}/sitemap.xml`;
       };
 
       if (numericPrice > 0 && Math.abs(numericPrice - currentPrice) >= 0.0001) {
+        const nowIso = new Date().toISOString();
         updatePayload.gia_cu = currentPrice;
+        updatePayload.old_price = currentPrice;
         updatePayload.price = numericPrice;
         updatePayload.price_text = `${numericPrice} Tỷ`;
-        updatePayload.ngay_doi_gia = new Date().toISOString();
         updatePayload.gia_nguon = numericPrice;
+        updatePayload.is_price_reduced = numericPrice < currentPrice;
+        updatePayload.ngay_doi_gia = nowIso;
+        updatePayload.price_updated_at = nowIso;
+        updatePayload.updated_at = nowIso;
       }
 
       const { error: updErr } = await supabase
