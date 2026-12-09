@@ -612,14 +612,14 @@
                   img: item.img,
                   img_list: JSON.stringify(item.imgList),
                   desc: item.desc,
-                  area: item.area,
+                  area: Math.round(Number(item.area) || 0),
                   house_number: item.houseNumber,
                   street: item.street,
-                  width: item.width,
-                  bedrooms: item.bedrooms,
-                  bathrooms: item.bathrooms,
+                  width: Number(item.width) || 0,
+                  bedrooms: Math.round(Number(item.bedrooms) || 0),
+                  bathrooms: Math.round(Number(item.bathrooms) || 0),
                   legal: item.legal,
-                  views: item.views
+                  views: Math.round(Number(item.views) || 0)
                 };
 
                 if (!supabaseHasViewsColumn) {
@@ -880,6 +880,23 @@
       }
       window.isNewListing = isNewListing;
 
+      function getTabSortTime(p) {
+        if (!p) return 0;
+        const now = Date.now();
+        const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
+        const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
+        const pubTime = p.published_at || p.publishedAt || p.created_at || p.createdAt ? new Date(p.published_at || p.publishedAt || p.created_at || p.createdAt).getTime() : 0;
+        const redTime = (p.isPriceReduced || p.is_price_reduced) && p.oldPrice !== undefined && p.oldPrice !== null && p.price < p.oldPrice && (p.priceUpdatedAt || p.price_updated_at) ? new Date(p.priceUpdatedAt || p.price_updated_at).getTime() : 0;
+        
+        const activePub = (pubTime > 0 && (now - pubTime) <= threeDaysMs) ? pubTime : 0;
+        const activeRed = (redTime > 0 && (now - redTime) <= twoDaysMs) ? redTime : 0;
+        
+        const maxEvent = Math.max(activePub, activeRed);
+        if (maxEvent > 0) return maxEvent;
+        return pubTime || (p.created_at ? new Date(p.created_at).getTime() : 0) || (p.updated_at ? new Date(p.updated_at).getTime() : 0) || 0;
+      }
+      window.getTabSortTime = getTabSortTime;
+
       // Hàm hiển thị sản phẩm lên trang
       function renderProducts(products, resetPagination = true) {
         if (resetPagination) {
@@ -890,18 +907,20 @@
         const sortedProducts = [...products];
         if (currentHomeTab === 'views') {
           sortedProducts.sort((a, b) => (b.views || 0) - (a.views || 0));
+        } else if (currentHomeTab === 'discount') {
+          sortedProducts.sort((a, b) => {
+            const tA = a.priceUpdatedAt || a.price_updated_at ? new Date(a.priceUpdatedAt || a.price_updated_at).getTime() : 0;
+            const tB = b.priceUpdatedAt || b.price_updated_at ? new Date(b.priceUpdatedAt || b.price_updated_at).getTime() : 0;
+            return tB - tA;
+          });
+        } else if (currentHomeTab === 'new') {
+          sortedProducts.sort((a, b) => {
+            const tA = a.published_at || a.publishedAt ? new Date(a.published_at || a.publishedAt).getTime() : 0;
+            const tB = b.published_at || b.publishedAt ? new Date(b.published_at || b.publishedAt).getTime() : 0;
+            return tB - tA;
+          });
         } else {
-          universalSortProperties(sortedProducts);
-          if (currentHomeTab === 'discount') {
-            sortedProducts.sort((a, b) => {
-              const twoDaysMs = 2 * 24 * 60 * 60 * 1000;
-              const aReduced = a.isPriceReduced && a.priceUpdatedAt && (Date.now() - new Date(a.priceUpdatedAt).getTime()) < twoDaysMs;
-              const bReduced = b.isPriceReduced && b.priceUpdatedAt && (Date.now() - new Date(b.priceUpdatedAt).getTime()) < twoDaysMs;
-              if (aReduced && !bReduced) return -1;
-              if (!aReduced && bReduced) return 1;
-              return 0;
-            });
-          }
+          sortedProducts.sort((a, b) => getTabSortTime(b) - getTabSortTime(a));
         }
 
         currentFilteredProducts = sortedProducts;
@@ -1154,17 +1173,7 @@
             return tB - tA;
           });
         } else {
-          filtered.sort((a, b) => {
-            const aPub = a.published_at || a.publishedAt ? new Date(a.published_at || a.publishedAt).getTime() : 0;
-            const aRed = (a.isPriceReduced || a.is_price_reduced) && a.oldPrice !== undefined && a.oldPrice !== null && a.price < a.oldPrice && (a.priceUpdatedAt || a.price_updated_at) ? new Date(a.priceUpdatedAt || a.price_updated_at).getTime() : 0;
-            const aMax = Math.max((now - aPub <= threeDaysMs ? aPub : 0), (now - aRed <= twoDaysMs ? aRed : 0));
-
-            const bPub = b.published_at || b.publishedAt ? new Date(b.published_at || b.publishedAt).getTime() : 0;
-            const bRed = (b.isPriceReduced || b.is_price_reduced) && b.oldPrice !== undefined && b.oldPrice !== null && b.price < b.oldPrice && (b.priceUpdatedAt || b.price_updated_at) ? new Date(b.priceUpdatedAt || b.price_updated_at).getTime() : 0;
-            const bMax = Math.max((now - bPub <= threeDaysMs ? bPub : 0), (now - bRed <= twoDaysMs ? bRed : 0));
-
-            return bMax - aMax;
-          });
+          filtered.sort((a, b) => getTabSortTime(b) - getTabSortTime(a));
         }
 
         renderProducts(filtered);
@@ -3809,18 +3818,27 @@
       window.forceSavePropertyFromModal = forceSavePropertyFromModal;
 
       async function executeSaveAdminProperty(publishStatus = 'published', skipDuplicateCheck = false) {
+        const parseNum = (val, fallback = 0) => {
+          const n = parseFloat(String(val ?? '').replace(/,/g, '.').trim());
+          return Number.isFinite(n) ? n : fallback;
+        };
+        const parseIntRound = (val, fallback = 0) => {
+          const n = parseNum(val, NaN);
+          return Number.isFinite(n) ? Math.round(n) : fallback;
+        };
+
         const propId = document.getElementById('formPropId')?.value?.trim() || '';
         const title = document.getElementById('formTitle')?.value?.trim() || '';
         const ward = document.getElementById('ap_wd_fld')?.value?.trim() || '';
-        const area = parseFloat(document.getElementById('formArea')?.value) || 0;
-        const width = parseFloat(document.getElementById('formWidth')?.value) || 0;
-        const price = parseFloat(document.getElementById('formPrice')?.value) || 0;
+        const area = parseIntRound(document.getElementById('formArea')?.value, 0);
+        const width = parseNum(document.getElementById('formWidth')?.value, 0);
+        const price = parseNum(document.getElementById('formPrice')?.value, 0);
         const isReduced = !!document.getElementById('formIsPriceReduced')?.checked;
-        const oldPriceRaw = parseFloat(document.getElementById('formOldPrice')?.value);
-        const oldPrice = isReduced && !isNaN(oldPriceRaw) && oldPriceRaw > 0 ? oldPriceRaw : null;
-        const bedrooms = parseInt(document.getElementById('formBedrooms')?.value || '0', 10) || 0;
-        const bathrooms = parseInt(document.getElementById('formBathrooms')?.value || '0', 10) || 0;
-        const floors = parseInt(document.getElementById('formFloors')?.value || '0', 10) || 0;
+        const oldPriceRaw = parseNum(document.getElementById('formOldPrice')?.value, NaN);
+        const oldPrice = isReduced && Number.isFinite(oldPriceRaw) && oldPriceRaw > 0 ? oldPriceRaw : null;
+        const bedrooms = parseIntRound(document.getElementById('formBedrooms')?.value, 0);
+        const bathrooms = parseIntRound(document.getElementById('formBathrooms')?.value, 0);
+        const floors = parseIntRound(document.getElementById('formFloors')?.value, 0);
         const direction = document.getElementById('formDirection')?.value || 'Không xác định';
         const legal = document.getElementById('formLegal')?.value?.trim() || 'Sổ hồng riêng';
         const badge = document.getElementById('formBadge')?.value?.trim() || '';
@@ -3862,14 +3880,19 @@
         const addressParts = [houseNumber, street, ward ? (ward.toLowerCase().startsWith('phường') ? ward : `Phường ${ward}`) : '', 'TP. Thủ Đức, TP.HCM'].filter(Boolean);
         const nowIso = new Date().toISOString();
         const existingProp = propId ? propertyData.find(item => String(item.id) === String(propId)) : null;
+        const hasPriceReduction = Boolean(isReduced && oldPrice !== null && price < oldPrice);
+        const priceChangedOnEdit = existingProp && Math.abs((Number(existingProp.price) || 0) - price) >= 0.0001;
+        const effectivePriceUpdatedAt = hasPriceReduction
+          ? (priceChangedOnEdit || !existingProp?.price_updated_at ? nowIso : existingProp.price_updated_at)
+          : (existingProp?.price_updated_at || null);
 
         const dbPayload = {
           title,
           price,
           price_text: `${price} Tỷ`,
           old_price: oldPrice,
-          is_price_reduced: isReduced && oldPrice && price < oldPrice,
-          price_updated_at: (isReduced && oldPrice && price < oldPrice) ? (existingProp?.price_updated_at || nowIso) : existingProp?.price_updated_at || null,
+          is_price_reduced: hasPriceReduction,
+          price_updated_at: effectivePriceUpdatedAt,
           ward,
           street,
           house_number: houseNumber,
@@ -3888,45 +3911,77 @@
           legal,
           publish_status: publishStatus,
           published_at: publishStatus === 'published' ? (existingProp?.published_at || nowIso) : (existingProp?.published_at || null),
-          is_featured: isFeatured,
+          is_featured: Boolean(isFeatured),
           featured_at: isFeatured ? (existingProp?.featured_at || nowIso) : null,
           featured_label: isFeatured ? featuredLabel : '',
           updated_at: nowIso
         };
 
+        if (hasPriceReduction) {
+          dbPayload.gia_cu = oldPrice;
+          dbPayload.ngay_doi_gia = effectivePriceUpdatedAt;
+        }
+
+        async function sendSupabaseRestWithRecovery(targetUrl, method, initialPayload) {
+          let payloadToSend = { ...initialPayload };
+          for (let attempt = 0; attempt < 4; attempt++) {
+            const res = await fetch(targetUrl, {
+              method,
+              headers: {
+                'apikey': supabaseAnonKey,
+                'Authorization': `Bearer ${supabaseAnonKey}`,
+                'Content-Type': 'application/json',
+                'Prefer': 'return=representation'
+              },
+              body: JSON.stringify(payloadToSend)
+            });
+            if (res.ok) {
+              return await res.json();
+            }
+            const errText = await res.text().catch(() => '');
+            let errJson = null;
+            try { errJson = errText ? JSON.parse(errText) : null; } catch (e) {}
+            const msg = errJson?.message || errText || `HTTP ${res.status}`;
+            const code = errJson?.code || '';
+
+            const missingColMatch = msg.match(/Could not find the ['"]([^'"]+)['"] column/i) || msg.match(/column ['"]?([a-zA-Z0-9_]+)['"]? of relation/i);
+            if (missingColMatch && missingColMatch[1] && Object.prototype.hasOwnProperty.call(payloadToSend, missingColMatch[1])) {
+              console.warn(`[Supabase] Bỏ qua cột không tồn tại "${missingColMatch[1]}" và thử lưu lại...`);
+              delete payloadToSend[missingColMatch[1]];
+              continue;
+            }
+            if ((code === '22P02' || /invalid input syntax for type integer/i.test(msg)) && attempt === 0) {
+              ['area', 'floors', 'bedrooms', 'bathrooms', 'views'].forEach(col => {
+                if (payloadToSend[col] !== undefined && payloadToSend[col] !== null) {
+                  payloadToSend[col] = Math.round(Number(payloadToSend[col]) || 0);
+                }
+              });
+              continue;
+            }
+            throw new Error(`HTTP ${res.status}: ${msg}`);
+          }
+          throw new Error('HTTP 400: Không thể lưu dữ liệu sau nhiều lần thử');
+        }
+
         try {
           let savedRow = null;
           if (supabaseUrl && supabaseAnonKey) {
             if (propId) {
-              const res = await fetch(`${supabaseUrl}/rest/v1/${supabaseTable}?id=eq.${propId}`, {
-                method: 'PATCH',
-                headers: {
-                  'apikey': supabaseAnonKey,
-                  'Authorization': `Bearer ${supabaseAnonKey}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'return=representation'
-                },
-                body: JSON.stringify(dbPayload)
-              });
-              if (!res.ok) throw new Error('HTTP ' + res.status);
-              const rows = await res.json();
+              const rows = await sendSupabaseRestWithRecovery(
+                `${supabaseUrl}/rest/v1/${supabaseTable}?id=eq.${encodeURIComponent(propId)}`,
+                'PATCH',
+                dbPayload
+              );
               savedRow = Array.isArray(rows) && rows[0] ? rows[0] : { ...existingProp, ...dbPayload, id: propId };
             } else {
               dbPayload.created_at = nowIso;
               dbPayload.views = 0;
               dbPayload.is_sold = false;
-              const res = await fetch(`${supabaseUrl}/rest/v1/${supabaseTable}`, {
-                method: 'POST',
-                headers: {
-                  'apikey': supabaseAnonKey,
-                  'Authorization': `Bearer ${supabaseAnonKey}`,
-                  'Content-Type': 'application/json',
-                  'Prefer': 'return=representation'
-                },
-                body: JSON.stringify(dbPayload)
-              });
-              if (!res.ok) throw new Error('HTTP ' + res.status);
-              const rows = await res.json();
+              const rows = await sendSupabaseRestWithRecovery(
+                `${supabaseUrl}/rest/v1/${supabaseTable}`,
+                'POST',
+                dbPayload
+              );
               savedRow = Array.isArray(rows) && rows[0] ? rows[0] : { ...dbPayload, id: Math.floor(Date.now() / 1000) };
             }
           } else {
