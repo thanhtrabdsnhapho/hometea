@@ -3913,7 +3913,7 @@
           published_at: publishStatus === 'published' ? (existingProp?.published_at || nowIso) : (existingProp?.published_at || null),
           is_featured: Boolean(isFeatured),
           featured_at: isFeatured ? (existingProp?.featured_at || nowIso) : null,
-          featured_label: isFeatured ? featuredLabel : '',
+          featured_label: (isFeatured && featuredLabel && featuredLabel.trim() !== '') ? featuredLabel.trim() : null,
           updated_at: nowIso
         };
 
@@ -3949,6 +3949,16 @@
               console.warn(`[Supabase] Bỏ qua cột không tồn tại "${missingColMatch[1]}" và thử lưu lại...`);
               delete payloadToSend[missingColMatch[1]];
               continue;
+            }
+            if (code === '23514' || /violates check constraint/i.test(msg)) {
+              if (/featured_label/i.test(msg) && payloadToSend.featured_label !== undefined) {
+                if (payloadToSend.featured_label !== null) {
+                  payloadToSend.featured_label = null;
+                } else {
+                  delete payloadToSend.featured_label;
+                }
+                continue;
+              }
             }
             if ((code === '22P02' || /invalid input syntax for type integer/i.test(msg)) && attempt === 0) {
               ['area', 'floors', 'bedrooms', 'bathrooms', 'views'].forEach(col => {
