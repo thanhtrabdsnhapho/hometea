@@ -512,6 +512,8 @@
           featured_label: item.featured_label || '',
           isSold: isSoldFlag,
           is_sold: isSoldFlag,
+          noi_dung_tho: item.noi_dung_tho || '',
+          bai_dang_tho: item.bai_dang_tho || '',
           created_at: item.created_at || item.createdAt || null,
           updated_at: item.updated_at || item.updatedAt || null
         };
@@ -3658,10 +3660,17 @@
             showToast('Không tìm thấy tin cần sửa!', false);
             return;
           }
+          const rawDescStr = String(p.desc || '').trim();
+          const rawNoiDungTho = String(p.noi_dung_tho || '').trim();
+          const rawBaiDangTho = String(p.bai_dang_tho || '').trim();
+          const looksLikeRawWarehouse = /^===\s*THONG TIN NGUON HANG\s*===/i.test(rawDescStr) || (rawNoiDungTho && rawDescStr === rawNoiDungTho);
+          const aiRawValue = rawNoiDungTho || (looksLikeRawWarehouse ? rawDescStr : '');
+          const cleanDescValue = looksLikeRawWarehouse ? rawBaiDangTho : (rawDescStr || rawBaiDangTho);
+
           if (formTitleEl) formTitleEl.innerHTML = `✏️ Chỉnh sửa tin #${escapeHtml(p.id)}`;
           setVal('formPropId', p.id);
           setVal('formAddress', p.address || '');
-          setVal('aiInputPrompt', '');
+          setVal('aiInputPrompt', aiRawValue);
           setVal('ap_hn_fld', p.houseNumber || p.house_number || '');
           setVal('formLoaiViTri', p.loaiViTri || p.loai_vi_tri || 'hem_xe_hoi');
           setVal('ap_st_fld', p.street || '');
@@ -3684,7 +3693,7 @@
           if (chkFeatured) chkFeatured.checked = isFeatured;
           toggleFormFeaturedOptions(isFeatured);
           setVal('formFeaturedLabel', p.featured_label || '');
-          setVal('formDesc', p.desc || '');
+          setVal('formDesc', cleanDescValue);
           window.uploadedImagesList = cleanImageUrlsList(p.imgList && p.imgList.length ? p.imgList : p.img);
           renderUploadedImagesPreviews();
 
@@ -3914,6 +3923,7 @@
           is_featured: Boolean(isFeatured),
           featured_at: isFeatured ? (existingProp?.featured_at || nowIso) : null,
           featured_label: (isFeatured && featuredLabel && featuredLabel.trim() !== '') ? featuredLabel.trim() : null,
+          noi_dung_tho: document.getElementById('aiInputPrompt')?.value?.trim() || existingProp?.noi_dung_tho || null,
           updated_at: nowIso
         };
 

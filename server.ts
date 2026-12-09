@@ -1447,7 +1447,7 @@ Sitemap: ${SITE_URL}/sitemap.xml`;
           noi_dung_tho: noi_dung_tho || "",
           bai_dang_tho: bai_dang_tho || "",
           title: `TIN ĐĂNG MỚI - ${ma_tk}`,
-          desc: noi_dung_tho || bai_dang_tho || "Đang cập nhật nội dung...",
+          desc: bai_dang_tho || "",
           price: numericPrice,
           price_text: `${numericPrice} Tỷ`,
           ward: khu || "Thủ Đức",
