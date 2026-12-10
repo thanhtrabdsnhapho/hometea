@@ -155,7 +155,7 @@ async function callGeminiWithKeyPool(
     keys = [DEFAULT_SYSTEM_GEMINI_KEYS[3]];
   } else if (keysInput === "AI_5") {
     keys = [DEFAULT_SYSTEM_GEMINI_KEYS[4]];
-  } else if (keysInput) {
+  } else if (keysInput && keysInput !== "auto") {
     keys = keysInput
       .split(/[,\s;\n]+/)
       .map(k => k.trim())
@@ -1015,7 +1015,7 @@ async function startServer() {
   // API router to proxy Gemini Chat calls
   app.post("/api/chat", async (req, res) => {
     const { userQuestion, warehouseData, systemInstruction, localKey } = req.body;
-    const apiKeyInput = localKey || process.env.GEMINI_API_KEY;
+    const apiKeyInput = (localKey && localKey !== "auto") ? localKey : process.env.GEMINI_API_KEY;
 
     try {
       // Thử gọi Gemini trước
@@ -1060,7 +1060,7 @@ async function startServer() {
   // API router to proxy AI Description helper
   app.post("/api/generate-desc", async (req, res) => {
     const { promptInput, localKey } = req.body;
-    const apiKeyInput = localKey || process.env.GEMINI_API_KEY;
+    const apiKeyInput = (localKey && localKey !== "auto") ? localKey : process.env.GEMINI_API_KEY;
 
     try {
       const reply = await callGeminiWithKeyPool(apiKeyInput, async (ai) => {
@@ -1096,7 +1096,7 @@ async function startServer() {
   // API router to analyze raw input data and extract structured parameters + copywriting
   app.post("/api/analyze-raw", async (req, res) => {
     const { rawInput, localKey } = req.body;
-    const apiKeyInput = localKey || process.env.GEMINI_API_KEY;
+    const apiKeyInput = (localKey && localKey !== "auto") ? localKey : process.env.GEMINI_API_KEY;
     // Convert any literal HTML break tags from user copy-paste or web references to clean actual newlines
     const sanitizedRawInput = (rawInput || "").replace(/<br\s*\/?>/gi, '\n');
 
