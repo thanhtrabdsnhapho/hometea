@@ -106,8 +106,10 @@
     <link rel="icon" type="image/png" sizes="512x512" href="/favicon-512.png">
     <link rel="apple-touch-icon" href="/favicon-512.png">
 
-    <!-- CSS StyleSheet (Đồng bộ, loại bỏ hoàn toàn Layout Shift CLS = 0) -->
-    <link rel="stylesheet" href="/css/style.min.css">
+    <!-- CSS StyleSheet (Tối ưu non-blocking render) -->
+    <link rel="preload" href="/css/style.min.css" as="style">
+    <link rel="stylesheet" href="/css/style.min.css" media="print" onload="this.media='all'">
+    <noscript><link rel="stylesheet" href="/css/style.min.css"></noscript>
   </head>
   <body>
     <!-- Link ẩn hỗ trợ Googlebot indexing khám phá danh sách bất động sản máy học -->
