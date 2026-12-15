@@ -915,11 +915,29 @@
             const tB = b.priceUpdatedAt || b.price_updated_at ? new Date(b.priceUpdatedAt || b.price_updated_at).getTime() : 0;
             return tB - tA;
           });
-        } else if (currentHomeTab === 'new') {
+        } else if (currentHomeTab === 'new' || currentHomeTab === 'all') {
           sortedProducts.sort((a, b) => {
-            const tA = a.published_at || a.publishedAt ? new Date(a.published_at || a.publishedAt).getTime() : 0;
-            const tB = b.published_at || b.publishedAt ? new Date(b.published_at || b.publishedAt).getTime() : 0;
-            return tB - tA;
+            const now = Date.now();
+            const threeDays = 3 * 24 * 60 * 60 * 1000;
+            const twoDays = 2 * 24 * 60 * 60 * 1000;
+
+            const pubA = a.published_at || a.publishedAt || a.created_at || a.createdAt ? new Date(a.published_at || a.publishedAt || a.created_at || a.createdAt).getTime() : 0;
+            const pubB = b.published_at || b.publishedAt || b.created_at || b.createdAt ? new Date(b.published_at || b.publishedAt || b.created_at || b.createdAt).getTime() : 0;
+            const isNewA = pubA > 0 && (now - pubA) <= threeDays;
+            const isNewB = pubB > 0 && (now - pubB) <= threeDays;
+
+            const redA = (a.isPriceReduced || a.is_price_reduced) && (a.priceUpdatedAt || a.price_updated_at) ? new Date(a.priceUpdatedAt || a.price_updated_at).getTime() : 0;
+            const redB = (b.isPriceReduced || b.is_price_reduced) && (b.priceUpdatedAt || b.price_updated_at) ? new Date(b.priceUpdatedAt || b.price_updated_at).getTime() : 0;
+            const isRedA = redA > 0 && (now - redA) <= twoDays;
+            const isRedB = redB > 0 && (now - redB) <= twoDays;
+
+            const prioA = (isNewA || isRedA) ? 1 : 0;
+            const prioB = (isNewB || isRedB) ? 1 : 0;
+
+            if (prioA !== prioB) {
+              return prioB - prioA;
+            }
+            return getTabSortTime(b) - getTabSortTime(a);
           });
         } else {
           sortedProducts.sort((a, b) => getTabSortTime(b) - getTabSortTime(a));
@@ -1780,13 +1798,18 @@
 
         menuToggle.setAttribute('aria-expanded', 'false');
 
-        menuToggle.addEventListener('click', (e) => {
-          e.preventDefault();
-          e.stopPropagation();
+        const toggleMenuAction = (e) => {
+          if (e) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
           const isOpen = navMenu.classList.toggle('open');
           menuToggle.classList.toggle('active', isOpen);
           menuToggle.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        });
+        };
+
+        menuToggle.onclick = toggleMenuAction;
+        menuToggle.addEventListener('click', toggleMenuAction);
 
         navMenu.querySelectorAll('.nav-link').forEach(link => {
           link.addEventListener('click', () => {

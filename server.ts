@@ -25,45 +25,42 @@ const upload = multer({
 
 // Helper function to safely call Gemini with automatic retries and exponential backoff
 async function generateContentWithRetry(ai: any, config: { model: string; contents: any; config?: any }) {
-  let targetModel = config.model;
-  // Use gemini-2.5-flash as the primary recommended model
-  if (!targetModel || targetModel === "gemini-3.5-flash" || targetModel === "gemini-3.1-flash-lite") {
-    targetModel = "gemini-2.5-flash";
-  }
+  const modelsToTry = ["gemini-3.5-flash", config.model || "gemini-2.5-flash", "gemini-2.5-flash"];
+  
+  let lastErr: any = null;
+  for (const targetModel of modelsToTry) {
+    const maxRetries = 2;
+    let delayMs = 500;
 
-  const maxRetries = 2;
-  let delayMs = 800;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          ...config,
+          model: targetModel
+        });
+      } catch (err: any) {
+        const errStr = err?.message || String(err);
+        lastErr = err;
+        console.warn(`[Attempt ${attempt}/${maxRetries}] Lỗi gọi model ${targetModel}: ${errStr}`);
+        
+        if (
+          errStr.includes("API_KEY_INVALID") || 
+          errStr.includes("invalid") ||
+          errStr.includes("forbidden")
+        ) {
+          throw new Error(`Gemini Key Invalid: ${errStr}`);
+        }
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      return await ai.models.generateContent({
-        ...config,
-        model: targetModel
-      });
-    } catch (err: any) {
-      const errStr = err?.message || String(err);
-      console.warn(`[Attempt ${attempt}/${maxRetries}] Lỗi gọi model ${targetModel}: ${errStr}`);
-      
-      // Fast-fail immediately if key is quota-exhausted, rate-limited, or invalid
-      if (
-        errStr.includes("429") || 
-        errStr.includes("RESOURCE_EXHAUSTED") || 
-        errStr.includes("quota") || 
-        errStr.includes("API_KEY_INVALID") || 
-        errStr.includes("invalid") ||
-        errStr.includes("forbidden")
-      ) {
-        throw new Error(`Gemini Key Quota/Invalid: ${errStr}`);
+        if (attempt === maxRetries) {
+          break; // Try next model in modelsToTry
+        }
+        
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        delayMs *= 1.5;
       }
-
-      if (attempt === maxRetries) {
-        throw new Error(`Lỗi kết nối Gemini API (${targetModel}): ${errStr}`);
-      }
-      
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-      delayMs *= 1.5;
     }
   }
+  throw lastErr || new Error("Lỗi kết nối Gemini API: Tất cả các model đều bận.");
 }
 
 // Helper function to call Groq API as automatic fallback model (llama-3.3-70b-versatile)
@@ -1430,59 +1427,145 @@ Sitemap: ${SITE_URL}/sitemap.xml`;
       if (!ma_tk) {
         return res.status(400).json({ status: "loi", error: "Thiếu mã TK (ma_tk)" });
       }
+      const normalizedMaTk = ma_tk.trim().toUpperCase();
       const numericPrice = typeof gia === "number" ? gia : parseFloat(gia) || 0;
       const imgListJson = image_urls && Array.isArray(image_urls) ? JSON.stringify(image_urls) : JSON.stringify([]);
       const firstImg = (image_urls && image_urls.length > 0) ? image_urls[0] : "https://images.unsplash.com/photo-1564013799912-8581894dff3e?auto=format&fit=crop&w=800&q=80";
+
+      let aiFields: any = {
+        title: `TIN ĐĂNG MỚI - ${normalizedMaTk}`,
+        desc: bai_dang_tho || noi_dung_tho || "",
+        ward: khu || "Thủ Đức",
+        area: 0,
+        width: 4,
+        bedrooms: 3,
+        bathrooms: 3,
+        floors: 3,
+        direction: "Không xác định",
+        legal: "Sổ hồng riêng",
+        badge: "Sổ Hồng Riêng"
+      };
+
+      if (noi_dung_tho && noi_dung_tho.trim().length > 10) {
+        try {
+          const sanitizedRawInput = noi_dung_tho.replace(/<br\s*\/?>/gi, '\n');
+          const reply = await callGeminiWithKeyPool(process.env.GEMINI_API_KEY, async (ai) => {
+            const promptInput = `Bạn là trợ lý BĐS TP. Thủ Đức. Phân tích thông tin thô sau và trả về JSON hợp lệ:
+{
+  "title": "TIÊU ĐỀ VIẾT HOA BẮT ĐẦU BẰNG 🔥",
+  "houseNumber": "...",
+  "street": "...",
+  "ward": "...",
+  "area": 0,
+  "width": 4,
+  "price": ${numericPrice},
+  "bedrooms": 3,
+  "bathrooms": 3,
+  "floors": 3,
+  "direction": "Không xác định",
+  "legal": "Sổ hồng riêng",
+  "badge": "...",
+  "desc": "..."
+}
+DỮ LIỆU THÔ:
+${sanitizedRawInput}`;
+            const resp = await generateContentWithRetry(ai, {
+              model: "gemini-2.5-flash",
+              contents: promptInput,
+              config: { responseMimeType: "application/json" }
+            });
+            return resp.text || "";
+          });
+          const cleaned = (reply || "").replace(/```json/gi, '').replace(/```/g, '').trim();
+          const parsed = JSON.parse(jsonRepair(cleaned));
+          if (parsed) {
+            aiFields = {
+              title: parsed.title || aiFields.title,
+              houseNumber: parsed.houseNumber || "",
+              street: parsed.street || "",
+              ward: parsed.ward || khu || "Thủ Đức",
+              area: parseFloat(parsed.area) || 0,
+              width: parseFloat(parsed.width) || 4,
+              price: parseFloat(parsed.price) || numericPrice,
+              bedrooms: parseInt(parsed.bedrooms) ?? 3,
+              bathrooms: parseInt(parsed.bathrooms) ?? 3,
+              floors: parseInt(parsed.floors) ?? 3,
+              direction: parsed.direction || "Không xác định",
+              legal: parsed.legal || "Sổ hồng riêng",
+              badge: parsed.badge || "",
+              desc: parsed.desc || bai_dang_tho || noi_dung_tho
+            };
+          }
+        } catch (aiErr) {
+          console.warn("[Nguon Nhap AI] Không thể phân tích tự động bằng AI, dùng dữ liệu thô:", aiErr);
+        }
+      }
+
       const { data: existingRows, error: fetchErr } = await supabase
         .from("properties_hometea")
-        .select("id, price, gia_nguon, publish_status")
-        .eq("ma_tk", ma_tk)
+        .select("id, price, gia_nguon, publish_status, ma_tk")
+        .eq("ma_tk", normalizedMaTk)
         .limit(1);
+
       if (fetchErr) {
         return res.status(500).json({ status: "loi", error: fetchErr.message });
       }
+
       if (!existingRows || existingRows.length === 0) {
         const newRecord = {
-          ma_tk,
+          ma_tk: normalizedMaTk,
           noi_dung_tho: noi_dung_tho || "",
-          bai_dang_tho: bai_dang_tho || "",
-          title: `TIN ĐĂNG MỚI - ${ma_tk}`,
-          desc: bai_dang_tho || "",
-          price: numericPrice,
-          price_text: `${numericPrice} Tỷ`,
-          ward: khu || "Thủ Đức",
+          bai_dang_tho: bai_dang_tho || aiFields.desc,
+          title: aiFields.title,
+          desc: aiFields.desc,
+          price: aiFields.price || numericPrice,
+          price_text: `${aiFields.price || numericPrice} Tỷ`,
+          ward: aiFields.ward,
+          street: aiFields.street,
+          house_number: aiFields.houseNumber,
+          area: aiFields.area,
+          width: aiFields.width,
+          bedrooms: aiFields.bedrooms,
+          bathrooms: aiFields.bathrooms,
+          floors: aiFields.floors,
+          direction: aiFields.direction,
+          legal: aiFields.legal,
+          badge: aiFields.badge,
           img: firstImg,
           img_list: imgListJson,
           publish_status: "draft",
-          gia_nguon: numericPrice,
+          gia_nguon: aiFields.price || numericPrice,
           created_at: new Date().toISOString()
         };
+
         const { data: insertData, error: insertErr } = await supabase
           .from("properties_hometea")
           .insert([newRecord])
           .select("id")
           .single();
+
         if (insertErr) {
           if (insertErr.message?.includes("unique") || insertErr.message?.includes("duplicate") || insertErr.message?.includes("ma_tk")) {
             return res.status(400).json({ status: "loi", error: "Đã tồn tại" });
           }
           return res.status(500).json({ status: "loi", error: insertErr.message });
         }
-        return res.status(200).json({ status: "tao_nhap", id: insertData?.id, ma_tk, old_price: null, new_price: numericPrice });
+        return res.status(200).json({ status: "tao_nhap", id: insertData?.id, ma_tk: normalizedMaTk, old_price: null, new_price: aiFields.price || numericPrice });
       } else {
         const currentProp = existingRows[0];
         const currentPrice = parseFloat(currentProp.price) || 0;
-        if (Math.abs(currentPrice - numericPrice) < 0.0001) {
-          return res.status(200).json({ status: "khong_doi", id: currentProp.id, ma_tk, old_price: currentPrice, new_price: numericPrice });
+        const newP = aiFields.price || numericPrice;
+        if (Math.abs(currentPrice - newP) < 0.0001) {
+          return res.status(200).json({ status: "khong_doi", id: currentProp.id, ma_tk: normalizedMaTk, old_price: currentPrice, new_price: newP });
         }
         const nowIso = new Date().toISOString();
         const updatePayload = {
           gia_cu: currentPrice,
           old_price: currentPrice,
-          price: numericPrice,
-          price_text: `${numericPrice} Tỷ`,
-          gia_nguon: numericPrice,
-          is_price_reduced: numericPrice < currentPrice,
+          price: newP,
+          price_text: `${newP} Tỷ`,
+          gia_nguon: newP,
+          is_price_reduced: newP < currentPrice,
           ngay_doi_gia: nowIso,
           price_updated_at: nowIso,
           updated_at: nowIso
@@ -1494,7 +1577,7 @@ Sitemap: ${SITE_URL}/sitemap.xml`;
         if (updateErr) {
           return res.status(500).json({ status: "loi", error: updateErr.message });
         }
-        return res.status(200).json({ status: "cap_nhat_gia", id: currentProp.id, ma_tk, old_price: currentPrice, new_price: numericPrice });
+        return res.status(200).json({ status: "cap_nhat_gia", id: currentProp.id, ma_tk: normalizedMaTk, old_price: currentPrice, new_price: newP });
       }
     } catch (err: any) {
       return res.status(500).json({ status: "loi", error: err?.message || String(err) });
@@ -1859,6 +1942,25 @@ Sitemap: ${SITE_URL}/sitemap.xml`;
         error: err.message || "Lỗi xử lý yêu cầu máy chủ"
       });
     }
+  });
+
+  // Thêm redirect 301 từ URL động cũ /chitiet.html?id=... về URL chuẩn SEO /chitiet/[id]-[slug] để chống lỗi duplicate content
+  app.get("/chitiet.html", async (req, res, next) => {
+    const propertyId = req.query.id;
+    if (propertyId) {
+      try {
+        const { data } = await supabase
+          .from('properties_hometea')
+          .select('id, title')
+          .eq('id', propertyId)
+          .single();
+        if (data) {
+          const slug = `${data.id}-${createSlug(data.title)}`;
+          return res.redirect(301, `/chitiet/${slug}`);
+        }
+      } catch (e) {}
+    }
+    next();
   });
 
   // Thêm rule rewrite /chitiet/:slug để chạy chuẩn trên cả dev/prod container với SSR meta tags cho SEO
