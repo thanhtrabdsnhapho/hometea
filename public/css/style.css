@@ -668,7 +668,6 @@
         max-width: 1200px;
         margin: 0 auto 80px auto;
         padding: 0 24px;
-        min-height: 1100px;
       }
 
       .section-header {
@@ -704,9 +703,7 @@
         display: grid;
         grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
         gap: 28px;
-        min-height: 1000px;
-        content-visibility: auto;
-        contain-intrinsic-size: auto 1000px;
+        min-height: 480px;
       }
 
       /* Card sản phẩm */
