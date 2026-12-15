@@ -704,6 +704,8 @@
         grid-template-columns: repeat(auto-fill, minmax(350px, 1fr));
         gap: 28px;
         min-height: 480px;
+        content-visibility: auto;
+        contain-intrinsic-size: auto 600px;
       }
 
       /* Card sản phẩm */
