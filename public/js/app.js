@@ -1134,15 +1134,10 @@
           }
 
           const pubTime = p.published_at || p.publishedAt ? new Date(p.published_at || p.publishedAt).getTime() : 0;
-          const isNew3Days = pubTime > 0 && (now - pubTime) <= threeDaysMs;
+          const hasPriceReduction = (p.isPriceReduced || p.is_price_reduced) && p.oldPrice !== undefined && p.oldPrice !== null && p.price < p.oldPrice;
 
-          const redTime = (p.isPriceReduced || p.is_price_reduced) && p.oldPrice !== undefined && p.oldPrice !== null && p.price < p.oldPrice && (p.priceUpdatedAt || p.price_updated_at) ? new Date(p.priceUpdatedAt || p.price_updated_at).getTime() : 0;
-          const isReduced2Days = redTime > 0 && (now - redTime) <= twoDaysMs;
-
-          if (currentHomeTab === 'new') {
-            if (!isNew3Days) return false;
-          } else if (currentHomeTab === 'discount') {
-            if (!isReduced2Days) return false;
+          if (currentHomeTab === 'discount') {
+            if (!hasPriceReduction) return false;
           }
 
           if (ward !== 'all' && p.ward !== ward) {
@@ -4156,7 +4151,14 @@
         const price = document.getElementById('formPrice')?.value || '';
         const legal = document.getElementById('formLegal')?.value || 'Sổ hồng riêng';
 
-        const promptInput = `Hãy viết bài mô tả bất động sản chuẩn cấu trúc Thanh Trà BĐS (mục THÔNG SỐ & GIÁ BÁN: và HIỆN TRẠNG:, dùng gạch đầu dòng '-', không dùng HTML <br>, không dùng từ ngữ nhất/duy nhất, kết thúc bằng câu mời liên hệ xem nhà không ghi số điện thoại) cho thông số sau:\nPhường: ${ward}, Đường: ${street}, Diện tích: ${area}m2, Ngang: ${width}m, Số tầng: ${floors}, Phòng ngủ: ${bedrooms}, WC: ${bathrooms}, Hướng: ${direction}, Giá: ${price} tỷ, Pháp lý: ${legal}.`;
+        const bedNum = parseInt(bedrooms, 10);
+        const bathNum = parseInt(bathrooms, 10);
+        let condNote = "";
+        if (bedNum === 0 || isNaN(bedNum)) condNote += " Tuyệt đối KHÔNG nhắc đến số phòng ngủ.";
+        if (bathNum === 0 || isNaN(bathNum)) condNote += " Tuyệt đối KHÔNG nhắc đến phòng vệ sinh/WC.";
+        if (!direction || direction === "Không xác định") condNote += " Tuyệt đối KHÔNG nhắc đến hướng nhà.";
+
+        const promptInput = `Hãy viết bài mô tả bất động sản chuẩn cấu trúc Thanh Trà BĐS (mục THÔNG SỐ & GIÁ BÁN: và HIỆN TRẠNG:, dùng gạch đầu dòng '-', không dùng HTML <br>, không dùng từ ngữ nhất/duy nhất, kết thúc bằng câu mời liên hệ xem nhà không ghi số điện thoại) cho thông số sau:\nPhường: ${ward}, Đường: ${street}, Diện tích: ${area}m2, Ngang: ${width}m, Số tầng: ${floors}, Phòng ngủ: ${bedrooms}, WC: ${bathrooms}, Hướng: ${direction}, Giá: ${price} tỷ, Pháp lý: ${legal}.${condNote}`;
         showToast('✍️ Đang nhờ AI viết mô tả...', true);
         try {
           const localKey = localStorage.getItem('gemini_api_key') || '';

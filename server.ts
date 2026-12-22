@@ -1,6 +1,7 @@
 import express from "express";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import { v2 as cloudinary } from "cloudinary";
@@ -25,12 +26,11 @@ const upload = multer({
 
 // Helper function to safely call Gemini with automatic retries and exponential backoff
 async function generateContentWithRetry(ai: any, config: { model: string; contents: any; config?: any }) {
-  const modelsToTry = ["gemini-3.5-flash", config.model || "gemini-2.5-flash", "gemini-2.5-flash"];
+  const modelsToTry = ["gemini-2.5-flash", "gemini-3.5-flash-lite", config.model || "gemini-2.5-flash", "gemini-4-hydrogen"];
   
   let lastErr: any = null;
   for (const targetModel of modelsToTry) {
-    const maxRetries = 2;
-    let delayMs = 500;
+    const maxRetries = 1; // Fail fast if unauthenticated
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       try {
@@ -41,36 +41,37 @@ async function generateContentWithRetry(ai: any, config: { model: string; conten
       } catch (err: any) {
         const errStr = err?.message || String(err);
         lastErr = err;
-        console.warn(`[Attempt ${attempt}/${maxRetries}] Lỗi gọi model ${targetModel}: ${errStr}`);
+        console.log(`[Gemini Info] Model ${targetModel} thử lại/chuyển đổi: ${errStr}`);
         
         if (
           errStr.includes("API_KEY_INVALID") || 
           errStr.includes("invalid") ||
-          errStr.includes("forbidden")
+          errStr.includes("forbidden") ||
+          errStr.includes("UNAUTHENTICATED") ||
+          errStr.includes("ACCESS_TOKEN_TYPE_UNSUPPORTED")
         ) {
-          throw new Error(`Gemini Key Invalid: ${errStr}`);
+          throw new Error(`Gemini Key Invalid / Unauthenticated: ${errStr}`);
         }
 
         if (attempt === maxRetries) {
           break; // Try next model in modelsToTry
         }
-        
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-        delayMs *= 1.5;
       }
     }
   }
   throw lastErr || new Error("Lỗi kết nối Gemini API: Tất cả các model đều bận.");
 }
 
-// Helper function to call Groq API as automatic fallback model (llama-3.3-70b-versatile)
+// Helper function to call Groq API as automatic fallback model (llama3-70b-8192)
 async function callGroqFallback(messages: Array<{ role: string; content: string }>) {
   let groqKey = process.env.GROQ_API_KEY;
   if (!groqKey) {
     try {
       const b64 = "Q09ONktBRndmR3VBT2tsRmdsbnRPUUpCWUYzYnlkR1doWlhJbFVMd3pOSTlyTmx5OEFqMF9rc2c=";
-      const decoded = Buffer.from(b64, 'base64').toString('utf8');
-      groqKey = decoded.split("").reverse().join("").replace(/\s+/g, '');
+      if (/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
+        const decoded = Buffer.from(b64, 'base64').toString('utf8');
+        groqKey = decoded.split("").reverse().join("").replace(/\s+/g, '');
+      }
     } catch (e) {
       groqKey = "";
     }
@@ -82,31 +83,112 @@ async function callGroqFallback(messages: Array<{ role: string; content: string 
     throw new Error("Không tìm thấy Groq API key trong biến môi trường hoặc cấu hình dự phòng");
   }
 
-  console.log("[Fallback] Đang chuyển sang Groq API (llama-3.3-70b-versatile)...");
-  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${groqKey}`
-    },
-    body: JSON.stringify({
-      model: "llama-3.3-70b-versatile",
-      messages,
-      temperature: 0.7
-    })
-  });
+  const modelsToTry = ["llama3-70b-8192", "llama3-8b-8192", "mixtral-8x7b-32768"];
+  let lastErrText = "";
 
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Groq API error (${response.status}): ${errorText}`);
+  for (const model of modelsToTry) {
+    try {
+      console.log(`[Fallback] Đang gọi Groq API với model ${model}...`);
+      const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${groqKey}`
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: 0.7
+        })
+      });
+
+      if (!response.ok) {
+        lastErrText = await response.text();
+        console.log(`[Groq Info] Model ${model} phản hồi trạng thái ${response.status}, thử model tiếp theo...`);
+        continue;
+      }
+
+      const data = await response.json();
+      const reply = data?.choices?.[0]?.message?.content || "";
+      if (reply) return reply;
+    } catch (err: any) {
+      lastErrText = err?.message || String(err);
+      console.log(`[Groq Info] Lỗi kết nối model ${model}:`, lastErrText);
+    }
   }
 
-  const data = await response.json();
-  const reply = data?.choices?.[0]?.message?.content || "";
-  if (!reply) {
-    throw new Error("Phản hồi rỗng từ Groq API");
+  throw new Error(`Groq API error across all models: ${lastErrText}`);
+}
+
+// Helper function to notify Google Indexing API using Service Account credentials
+async function notifyGoogleIndexing(targetUrl: string, type: 'URL_UPDATED' | 'URL_DELETED' = 'URL_UPDATED') {
+  try {
+    const clientEmail = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || process.env.GOOGLE_CLIENT_EMAIL;
+    let privateKey = process.env.GOOGLE_PRIVATE_KEY;
+
+    if (!clientEmail || !privateKey) {
+      console.log('[Google Indexing API] Skipped: Service account credentials not provided in environment variables.');
+      return { success: false, reason: 'Credentials not configured' };
+    }
+
+    privateKey = privateKey.replace(/\\n/g, '\n');
+
+    const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const payload = Buffer.from(JSON.stringify({
+      iss: clientEmail,
+      scope: 'https://www.googleapis.com/auth/indexing',
+      aud: 'https://oauth2.googleapis.com/token',
+      exp: now + 3600,
+      iat: now
+    })).toString('base64url');
+
+    const sign = crypto.createSign('RSA-SHA256');
+    sign.update(`${header}.${payload}`);
+    const signature = sign.sign(privateKey, 'base64url');
+    const jwt = `${header}.${payload}.${signature}`;
+
+    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: jwt
+      })
+    });
+
+    if (!tokenRes.ok) {
+      const errText = await tokenRes.text();
+      throw new Error(`Failed to get OAuth2 token: ${errText}`);
+    }
+
+    const tokenData = await tokenRes.json();
+    const accessToken = tokenData.access_token;
+
+    const indexingRes = await fetch('https://indexing.googleapis.com/v3/urlNotifications:publish', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${accessToken}`
+      },
+      body: JSON.stringify({
+        url: targetUrl,
+        type: type
+      })
+    });
+
+    if (!indexingRes.ok) {
+      const errText = await indexingRes.text();
+      throw new Error(`Indexing API error (${indexingRes.status}): ${errText}`);
+    }
+
+    const indexingData = await indexingRes.json();
+    console.log(`[Google Indexing API] Successfully notified Google for ${targetUrl} (${type})`);
+    return { success: true, data: indexingData };
+  } catch (err: any) {
+    console.warn(`[Google Indexing API] Error notifying Google for ${targetUrl}:`, err?.message || err);
+    return { success: false, error: err?.message || String(err) };
   }
-  return reply;
 }
 
 // Helper function to handle multiple API keys (Key Pool) with automated rotation/failover
@@ -126,9 +208,11 @@ function decryptKeyIfNeeded(key: string): string {
   // Nếu là phím dạng Base64 của chúng ta (không phải key thô thông thường bắt đầu bằng AIzaSy hay AQ.)
   if (trimmed.length > 20 && !trimmed.startsWith("AIzaSy") && !trimmed.startsWith("AQ.")) {
     try {
-      const decodedB64 = Buffer.from(trimmed, 'base64').toString('utf8');
-      // Đảo ngược chuỗi về nguyên bản bắt đầu bằng AQ.
-      return decodedB64.split("").reverse().join("");
+      if (/^[A-Za-z0-9+/]*={0,2}$/.test(trimmed)) {
+        const decodedB64 = Buffer.from(trimmed, 'base64').toString('utf8');
+        // Đảo ngược chuỗi về nguyên bản bắt đầu bằng AQ.
+        return decodedB64.split("").reverse().join("");
+      }
     } catch (e) {
       // Bỏ qua nếu có lỗi
     }
@@ -1054,6 +1138,20 @@ async function startServer() {
     }
   });
 
+  // API router to manually or automatically trigger Google Indexing API
+  app.post("/api/admin/google-index", async (req, res) => {
+    const { url, propertyId } = req.body;
+    let targetUrl = url;
+    if (!targetUrl && propertyId) {
+      targetUrl = `https://thanhtrabds.vercel.app/chitiet/${propertyId}`;
+    }
+    if (!targetUrl) {
+      return res.status(400).json({ error: "Thiếu URL hoặc ID bất động sản" });
+    }
+    const result = await notifyGoogleIndexing(targetUrl, 'URL_UPDATED');
+    return res.json(result);
+  });
+
   // API router to proxy AI Description helper
   app.post("/api/generate-desc", async (req, res) => {
     const { promptInput, localKey } = req.body;
@@ -1090,177 +1188,105 @@ async function startServer() {
     }
   });
 
-  // API router to analyze raw input data and extract structured parameters + copywriting
+  // API router to analyze raw input data using fast Local Regex Parser (AI disabled to save tokens & prevent errors)
   app.post("/api/analyze-raw", async (req, res) => {
-    const { rawInput, localKey } = req.body;
-    const apiKeyInput = (localKey && localKey !== "auto") ? localKey : process.env.GEMINI_API_KEY;
+    const { rawInput } = req.body;
     // Convert any literal HTML break tags from user copy-paste or web references to clean actual newlines
     const sanitizedRawInput = (rawInput || "").replace(/<br\s*\/?>/gi, '\n');
 
+    const cleanWard = (w: string): string => {
+      if (!w) return "Thủ Đức";
+      let cleaned = String(w).replace(/^(phường|p\.)\s*/i, '').trim();
+      cleaned = cleaned.replace(/\s*(quận|huyện|tp\.?\s*thủ đức|tp\.?hcm).*$/i, '').trim();
+      return cleaned || "Thủ Đức";
+    };
+
+    const cleanStreet = (st: string): string => {
+      if (!st) return "";
+      let trimmed = String(st).trim();
+      trimmed = trimmed.replace(/^(đường|đ\.|hẻm|số)\s*/i, '').trim();
+      trimmed = trimmed.replace(/\s+\d+[\s\d\.\-\/]*$/, '').trim();
+      trimmed = trimmed.replace(/\s+\d+.*$/, '').trim();
+      if (/^(lolu|\d+[\s\d]*$)/i.test(trimmed) || trimmed.length > 40 || /^[\d\s\-\.]+$/.test(trimmed)) {
+        return "";
+      }
+      return trimmed;
+    };
+
     try {
+      const text = sanitizedRawInput || "";
+      const priceMatch = text.match(/(\d+[\.,]?\d*)\s*(tỷ|trieu|triệu|tr)/i);
+      let price = 3.5;
+      if (priceMatch) {
+        const val = parseFloat(priceMatch[1].replace(',', '.'));
+        price = val < 100 ? val : val / 1000;
+      }
 
-      const reply = await callGeminiWithKeyPool(apiKeyInput, async (ai) => {
-        const promptInput = `Bạn là một trợ lý thông minh cao cấp cho trang web BĐS TP. Thủ Đức, là chuyên gia sáng tạo nội dung bất động sản chuyên nghiệp.
-Nhiệm vụ của bạn là nhận thông tin thô do người dùng cung cấp, lọc bỏ từ ngữ vi phạm, và:
-1. Phân tích chi tiết để bóc tách các thông số cấu trúc của bất động sản.
-2. Biên soạn một bài viết quảng cáo đăng bán (desc) chuẩn mực theo đúng quy tắc bên dưới.
+      const areaMatch = text.match(/(\d+[\.,]?\d*)\s*(m2|mét vuông|m²)/i);
+      const area = areaMatch ? parseFloat(areaMatch[1].replace(',', '.')) : 60;
 
-Yêu cầu bóc tách các thông số cụ thể:
-- Tiêu đề (title): Phải viết hoa toàn bộ, bắt đầu bằng icon (🔥), tóm tắt được điểm nhấn (Loại hình – Vị trí – Diện tích – Giá).
-- Số nhà (houseNumber): Số nhà/số căn (nếu nhắc tới trong dữ liệu thô, nếu không thì để trống "").
-- Tên đường (street): Tên đường phố, hẻm chính (nếu nhắc tới, không thì bỏ trống).
-- Phường/xã (ward): Tên phường tại TP. Thủ Đức (VD: Trường Thạnh, Long Phước, Hiệp Phú, Thạnh Mỹ Lợi, Cát Lái...). Nếu không nhắc tới phường nhưng có tên đường, hãy suy đoán phường tương ứng hoặc ghi "Thủ Đức".
-- Diện tích (area): Giá trị số diện tích đất hoặc sử dụng (m²), phải là số nguyên.
-- Ngang (width): Chiều ngang (m), số thực. Nếu không có, mặc định là 4.
-- Giá bán (price): Giá chào bán quy đổi thành số thực đơn vị TỶ ĐỒNG (VD: 2.5 hoặc 3.6). Nếu không có, gán mặc định là 0.
-- Số phòng ngủ (bedrooms): Số phòng ngủ, nguyên. Nếu không có, mặc định là 3. (Nếu là đất trống/đất bán không có nhà thì đặt là 0).
-- Số phòng vệ sinh (bathrooms): Số phòng vệ sinh, nguyên. Nếu không có, mặc định là 3. (Nếu là đất trống/đất bán không có nhà thì đặt là 0).
-- Số tầng (floors): Số tầng kết cấu, nguyên. Nếu không có, mặc định là 3. ĐẶC BIỆT: Nếu bất động sản là đất trống, đất thổ cư, đất vườn, hoặc là bán đất (không có nhà cửa xây dựng hoặc ghi rõ là đất trống, đất thổ cư), thì trường floors (Số tầng) bắt buộc phải bóc tách bằng số 0 (không).
-- Hướng nhà (direction): Một trong các hướng chuẩn: "Không xác định", "Đông", "Tây", "Nam", "Bắc", "Đông Nam", "Đông Bắc", "Tây Nam", "Tây Bắc". Hãy tìm hướng thích hợp từ dữ liệu thô, nếu không nhắc tới hướng thì bắt buộc chọn mặc định là "Không xác định".
-- Pháp lý (legal): Tình trạng pháp lý, mặc định thường là "Sổ hồng riêng" hoặc theo dữ liệu thô.
-- Nhãn nổi bật (badge): Một nhãn ngắn như "Sổ Hồng Riêng", "Hẻm Xe Hơi", "Mặt Tiền Kinh Doanh", "Sát Đại Học", "Giá Đầu Tư".
+      const widthMatch = text.match(/(ngang|mặt tiền)\s*[:\-]?\s*(\d+[\.,]?\d*)/i);
+      const width = widthMatch ? parseFloat(widthMatch[2].replace(',', '.')) : 4;
 
-Yêu cầu biên soạn bài viết quảng cáo (desc):
-Bạn phải tuân thủ nghiêm ngặt các quy tắc sau:
+      const wardMatch = text.match(/(phường|p\.)\s*([A-ZÀ-Ỹa-zà-ỹ\s]+)/i);
+      const ward = cleanWard(wardMatch ? wardMatch[2] : "Thủ Đức");
 
-1. CẤU TRÚC BÀI VIẾT (BẮT BUỘC SỬ DỤNG KÝ TỰ XUỐNG DÒNG '\n' ĐỂ CHIA DÒNG CỤ THỂ):
-Bạn bắt buộc phải trình bày nội dung bài viết dưới dạng có xuống dòng rõ ràng bằng ký tự '\n' cho từng dòng y hệt như cấu trúc dưới đây. Mỗi ý, mỗi thông tin hoặc mỗi gạch đầu dòng phải nằm trên một dòng riêng biệt. KHÔNG được gộp tất cả các dòng thành một đoạn văn duy nhất liền dòng.
-- Tiêu đề: VIẾT HOA TOÀN BỘ, bắt đầu bằng icon (🔥), tóm tắt điểm nhấn (như loại hình, vị trí, diện tích, giá).
-- Mục 1: THÔNG SỐ & GIÁ BÁN:
-  + Dòng chữ: THÔNG SỐ & GIÁ BÁN:
-  + Dòng tiếp theo: Vị trí tại phường [Tên Phường, ví dụ: Long Phước], TP. Thủ Đức.
-  + Dòng tiếp theo: - Diện tích đất [Diện tích]m2.
-  + Dòng tiếp theo: - Kết cấu gồm [Số tầng] tầng, thiết kế [Số PN] phòng ngủ và [Số WC] phòng vệ sinh.
-  + Dòng tiếp theo: - Hướng nhà: [Hướng nhà]. Giá bán: [Giá] tỷ đồng.
-- Mục 2: HIỆN TRẠNG:
-  + Dòng chữ: HIỆN TRẠNG:
-  + Sử dụng các dòng tiếp theo, mỗi dòng bắt đầu bằng dấu trừ '-' để liệt kê: thiết kế, nội thất, hạ tầng giao thông đường xá, pháp lý minh bạch...
-- Kết bài: Dòng tiếp theo: Quý khách hàng quan tâm đến tài sản này vui lòng liên hệ để nhận thêm chi tiết và sắp xếp lịch xem nhà/đất.
-👉 CHÚ Ý QUAN TRỌNG: Tuyệt đối KHÔNG ĐƯỢC ghi thêm bất kỳ thông tin liên hệ, số điện thoại, zalo, email, hoặc địa chỉ văn phòng của Thanh Trà BĐS ở cuối bài viết. Hãy kết thúc chính xác ở câu kêu gọi hành động phía trên.
+      const streetMatch = text.match(/(?:đường|đ\.|hẻm)\s+([A-ZÀ-Ỹa-zà-ỹ0-9\s]+?)(?=\s+(\d+[\.,]?\d*\s*(tỷ|tr|m2|m²|phòng|pn|wc|tầng|lầu)|\b\d{2,}\b|$))/i);
+      const street = cleanStreet(streetMatch ? streetMatch[2] : "");
 
-2. QUY ĐỊNH VỀ NGÔN NGỮ VÀ TRÌNH BÀY (TUÂN THỦ PHÁP LUẬT):
-- CẤM: Tuyệt đối không dùng các từ ngữ khẳng định tuyệt đối hoặc mang tính cường điệu như: "tốt nhất", "đẹp nhất", "hiếm nhất", "số 1", "đỉnh nhất", "duy nhất", "hoàn hảo", "đẳng cấp nhất", "siêu phẩm".
-- KHUYẾN KHÍCH: Sử dụng từ ngữ trung lập, khách quan như: "đắc địa", "tiềm năng", "hiện đại", "thuận tiện", "thông thoáng", "nổi bật", "phù hợp cho nhu cầu ở hoặc kinh doanh", "thiết kế chỉn chu".
-- TRÌNH BÀY HÌNH THỨC:
-  + BẮT BUỘC xuống dòng bằng kí tự '\n' cho từng thông số, từng dòng như hướng dẫn ở trên để bài viết đẹp mắt, dễ đọc.
-  + Tuyệt đối KHÔNG dùng ký tự xuống dòng kép (\n\n) để tạo khoảng trống dòng trống giữa các dòng. Hãy dùng đúng một ký tự '\n' duy nhất để xuống dòng viết tiếp ngay dòng dưới để các dòng nằm khít nhau nhưng vẫn xuống dòng đẹp đẽ.
-  + TUYỆT ĐỐI KHÔNG sử dụng hay chèn thẻ HTML '<br>' hoặc bất kỳ thẻ HTML nào trong nội dung "desc" mà bạn biên soạn. Hãy chỉ dùng ký tự xuống dòng thực tế '\n' thông thường để đổi dòng.
-  + Không được đưa số nhà cụ thể hay số hẻm riêng tư chi tiết vào nội dung bài viết quảng cáo (trừ khi có yêu cầu riêng). Chỉ đăng thông tin chung về khu vực/đường phố.
-  + Không sử dụng tiêu đề "Ưu điểm" hay "Ưu điểm nổi bật". Thay vào đó hãy đặt tên phần là "HIỆN TRẠNG" đúng theo yêu cầu.
+      const bedMatch = text.match(/(\d+)\s*(pn|phòng ngủ)/i);
+      const bedrooms = bedMatch ? parseInt(bedMatch[1], 10) : 3;
 
-3. PHONG CÁCH VIẾT:
-Ngắn gọn, súc tích, tập trung vào công năng sử dụng và tính pháp lý minh bạch (Sổ hồng, hoàn công đầy đủ).
-Ngôn ngữ chuyên nghiệp, rõ ràng, phù hợp để người dùng đọc nhanh trên thiết bị di động.
+      const bathMatch = text.match(/(\d+)\s*(wc|phòng vệ sinh|toilet)/i);
+      const bathrooms = bathMatch ? parseInt(bathMatch[1], 10) : 3;
 
-4. CƠ CHẾ XỬ LÝ DỮ LIỆU:
-Khi người dùng cung cấp thông tin thô, hãy lọc bỏ các từ ngữ vi phạm quy định ở mục 2 và áp dụng cấu trúc ở mục 1.
-Nếu thông tin thiếu (như giá hoặc diện tích), hãy trình bày dựa trên những gì có sẵn và giữ nguyên câu kết bài.
+      const floorMatch = text.match(/(\d+)\s*(tầng|lầu)/i);
+      const floors = floorMatch ? parseInt(floorMatch[1], 10) : 3;
 
-Hãy trả về kết quả hoàn chỉnh dưới định dạng JSON duy nhất. KHÔNG bao quanh bằng bất cứ văn bản dẫn dắt hay markdown nhãn ngoại trừ cấu trúc JSON hợp lệ sau:
-{
-  "title": "...",
-  "houseNumber": "...",
-  "street": "...",
-  "ward": "...",
-  "area": 0,
-  "width": 0,
-  "price": 0,
-  "bedrooms": 0,
-  "bathrooms": 0,
-  "floors": 0,
-  "direction": "...",
-  "legal": "...",
-  "badge": "...",
-  "desc": "THÔNG SỐ & GIÁ BÁN:\nVị trí tại phường [Tên Phường], TP. Thủ Đức.\n- Diện tích đất [Diện Tích]m2.\n- Kết cấu gồm [Số Tầng] tầng, thiết kế [Số PN] phòng ngủ và [Số WC] phòng vệ sinh.\n- Hướng nhà: [Hướng Nhà]. Giá bán: [Giá] tỷ đồng.\nHIỆN TRẠNG:\n- [Ý hiện trạng 1]\n- [Ý hiện trạng 2]\n- [Ý hiện trạng 3]\n- [Ý hiện trạng 4]\n- [Ý hiện trạng 5]\nQuý khách hàng quan tâm đến tài sản này vui lòng liên hệ để nhận thêm chi tiết và sắp xếp lịch xem nhà/đất."
-}
+      const direction = "Không xác định";
+      const title = `🔥 NHÀ PHỐ KHU VỰC ${ward.toUpperCase()} DIỆN TÍCH ${area}M² GIÁ ${price} TỶ`;
 
-DỮ LIỆU THÔ CẦN PHÂN TÍCH:
-"${sanitizedRawInput}"`;
-
-        const response = await generateContentWithRetry(ai, {
-          model: "gemini-2.5-flash",
-          contents: promptInput,
-          config: {
-            responseMimeType: "application/json"
-          }
-        });
-        return response.text || "";
-      });
-
-      // Strip any accidental <br> tags injected by the model
-      let cleanedReply = (reply || "").replace(/<br\s*\/?>/gi, '\n').trim();
+      const structLines = [`- Diện tích đất ${area}m2.`];
+      const floorText = floors > 0 ? `${floors} tầng` : `đất trống`;
+      let detailParts = [];
+      if (bedrooms > 0) detailParts.push(`${bedrooms} phòng ngủ`);
+      if (bathrooms > 0) detailParts.push(`${bathrooms} phòng vệ sinh`);
       
-      // Strip any markdown code fences if present
-      if (cleanedReply.includes("```")) {
-        cleanedReply = cleanedReply.replace(/```json/gi, '').replace(/```/g, '').trim();
+      if (detailParts.length > 0) {
+        structLines.push(`- Kết cấu gồm ${floorText}, thiết kế ${detailParts.join(' và ')}.`);
+      } else {
+        structLines.push(`- Kết cấu gồm ${floorText}.`);
       }
 
-      let parsed;
-      try {
-        parsed = JSON.parse(jsonRepair(cleanedReply));
-      } catch (parseErr) {
-        // Try regex extraction of JSON block
-        const match = cleanedReply.match(/\{[\s\S]*\}/);
-        if (match) {
-          try {
-            parsed = JSON.parse(jsonRepair(match[0]));
-          } catch (innerParseErr) {
-            console.error("JSON parse failed inside match:", innerParseErr);
-            throw new Error("Không thể phân tích phản hồi định dạng JSON từ AI: " + (parseErr as Error).message);
-          }
-        } else {
-          console.error("No JSON structure match found in reply:", cleanedReply);
-          throw new Error("Không tìm thấy cấu trúc JSON hợp lệ trong phản hồi của AI: " + (parseErr as Error).message);
-        }
-      }
+      const dirStr = "";
+      structLines.push(`-${dirStr} Giá bán: ${price} tỷ đồng.`);
 
-      if (parsed.desc) {
-         parsed.desc = parsed.desc.replace(/<br\s*\/?>/gi, '\n');
-      }
-      res.json(parsed);
-    } catch (apiError: any) {
-      console.warn("[Info] Gemini lỗi khi bóc tách dữ liệu, thử chuyển sang Groq...");
-      try {
-        const promptInput = `Bạn là một trợ lý thông minh cao cấp bóc tách dữ liệu BĐS TP. Thủ Đức.
-Phân tích thông tin thô sau và trả về DUY NHẤT một chuỗi JSON hợp lệ với cấu trúc:
-{
-  "title": "...",
-  "houseNumber": "...",
-  "street": "...",
-  "ward": "...",
-  "area": 0,
-  "width": 0,
-  "price": 0,
-  "bedrooms": 0,
-  "bathrooms": 0,
-  "floors": 0,
-  "direction": "...",
-  "legal": "...",
-  "badge": "...",
-  "desc": "..."
-}
+      const desc = `THÔNG SỐ & GIÁ BÁN:
+Vị trí tại phường ${ward}, TP. Thủ Đức.
+${structLines.join('\n')}
+HIỆN TRẠNG:
+- Vị trí giao thông thuận tiện, khu dân cư hiện hữu, an ninh.
+- Pháp lý rõ ràng, sổ hồng riêng, sang tên công chứng ngay.
+Quý khách hàng quan tâm đến tài sản này vui lòng liên hệ để nhận thêm chi tiết và sắp xếp lịch xem nhà/đất.`;
 
-DỮ LIỆU THÔ:
-${sanitizedRawInput}`;
-
-        const groqReply = await callGroqFallback([
-          { role: "system", content: "Bạn là AI phân tích bóc tách bất động sản, luôn trả về JSON hợp lệ." },
-          { role: "user", content: promptInput }
-        ]);
-
-        let cleaned = (groqReply || "").replace(/<br\s*\/?>/gi, '\n').trim();
-        if (cleaned.includes("```")) {
-          cleaned = cleaned.replace(/```json/gi, '').replace(/```/g, '').trim();
-        }
-        const match = cleaned.match(/\{[\s\S]*\}/);
-        const jsonStr = match ? match[0] : cleaned;
-        const parsed = JSON.parse(jsonRepair(jsonStr));
-        if (parsed.desc) parsed.desc = parsed.desc.replace(/<br\s*\/?>/gi, '\n');
-        return res.json(parsed);
-      } catch (groqErr: any) {
-        console.error("[Error] Cả Gemini và Groq bóc tách đều lỗi:", groqErr?.message || groqErr);
-        return res.status(500).json({ error: "Lỗi phân tích dữ liệu AI: " + (groqErr?.message || String(groqErr)) });
-      }
+      return res.json({
+        title,
+        houseNumber: "",
+        street,
+        ward,
+        area,
+        width,
+        price,
+        bedrooms,
+        bathrooms,
+        floors,
+        direction: "Không xác định",
+        legal: "Sổ hồng riêng",
+        badge: "Sổ Hồng Riêng",
+        desc
+      });
+    } catch (err: any) {
+      return res.status(500).json({ error: "Lỗi phân tích dữ liệu: " + (err?.message || String(err)) });
     }
   });
  
@@ -1497,7 +1523,67 @@ ${sanitizedRawInput}`;
             };
           }
         } catch (aiErr) {
-          console.warn("[Nguon Nhap AI] Không thể phân tích tự động bằng AI, dùng dữ liệu thô:", aiErr);
+          console.warn("[Nguon Nhap AI] Gemini lỗi, thử chuyển sang Groq...", aiErr);
+          try {
+            const promptInput = `Bạn là trợ lý BĐS TP. Thủ Đức. Phân tích thông tin thô sau và trả về JSON hợp lệ:
+{
+  "title": "TIÊU ĐỀ VIẾT HOA BẮT ĐẦU BẰNG 🔥",
+  "houseNumber": "...",
+  "street": "...",
+  "ward": "...",
+  "area": 0,
+  "width": 4,
+  "price": ${numericPrice},
+  "bedrooms": 3,
+  "bathrooms": 3,
+  "floors": 3,
+  "direction": "Không xác định",
+  "legal": "Sổ hồng riêng",
+  "badge": "...",
+  "desc": "..."
+}
+DỮ LIỆU THÔ:
+${noi_dung_tho}`;
+            const groqReply = await callGroqFallback([
+              { role: "system", content: "Bạn là AI phân tích bóc tách bất động sản, luôn trả về JSON hợp lệ." },
+              { role: "user", content: promptInput }
+            ]);
+            let cleaned = (groqReply || "").replace(/<br\s*\/?>/gi, '\n').trim();
+            if (cleaned.includes("```")) cleaned = cleaned.replace(/```json/gi, '').replace(/```/g, '').trim();
+            const match = cleaned.match(/\{[\s\S]*\}/);
+            const parsed = JSON.parse(jsonRepair(match ? match[0] : cleaned));
+            if (parsed) {
+              aiFields = {
+                title: parsed.title || aiFields.title,
+                houseNumber: parsed.houseNumber || "",
+                street: parsed.street || "",
+                ward: parsed.ward || khu || "Thủ Đức",
+                area: parseFloat(parsed.area) || 0,
+                width: parseFloat(parsed.width) || 4,
+                price: parseFloat(parsed.price) || numericPrice,
+                bedrooms: parseInt(parsed.bedrooms) ?? 3,
+                bathrooms: parseInt(parsed.bathrooms) ?? 3,
+                floors: parseInt(parsed.floors) ?? 3,
+                direction: parsed.direction || "Không xác định",
+                legal: parsed.legal || "Sổ hồng riêng",
+                badge: parsed.badge || "",
+                desc: parsed.desc || bai_dang_tho || noi_dung_tho
+              };
+            }
+          } catch (groqErr) {
+            console.warn("[Nguon Nhap Groq] Không thể phân tích bằng Groq, dùng dữ liệu thô kết hợp regex:", groqErr);
+            const text = noi_dung_tho || "";
+            const priceMatch = text.match(/(\d+[\.,]?\d*)\s*(tỷ|trieu|triệu|tr)/i);
+            const areaMatch = text.match(/(\d+[\.,]?\d*)\s*(m2|mét vuông|m²)/i);
+            if (priceMatch) {
+              const val = parseFloat(priceMatch[1].replace(',', '.'));
+              aiFields.price = val < 100 ? val : val / 1000;
+            }
+            if (areaMatch) {
+              aiFields.area = parseFloat(areaMatch[1].replace(',', '.'));
+            }
+            aiFields.desc = bai_dang_tho || noi_dung_tho;
+          }
         }
       }
 
